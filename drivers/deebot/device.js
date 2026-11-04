@@ -396,7 +396,12 @@ class VacuumDevice extends Device {
 			this.vacbot.on('ErrorCode', async (error) => await this.onErrorCode(error));
 			this.vacbot.on('LastError', async (error) => await this.onLastError(error));
 
-			this.vacbot.on('WaterBoxScrubbingType', async (mode) => { this.log('WaterBoxScrubbingType: ' + mode); });
+			// The robot repeats this several times a minute while cleaning; log only changes so it doesn't fill the 500-line log
+			this.vacbot.on('WaterBoxScrubbingType', async (mode) => {
+				if (mode === this._lastScrubbingType) return;
+				this._lastScrubbingType = mode;
+				if (appdebug) { this.log('WaterBoxScrubbingType: ' + mode); }
+			});
 
 			if (!this.vacbot.is950type_V2()) {
 				this.vacbot.on('CleanReport', (cleanReport) => this.onCleanReport(cleanReport));
