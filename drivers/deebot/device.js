@@ -19,8 +19,19 @@ class VacuumDevice extends Device {
 		this.log('Device ' + this.getName() + ' has been initialized');
 
 		await this._updateCapabilities();
-		await this.setAvailable();	
+		await this.setAvailable();
 
+		// A repair calls onInit again, the listeners from the first call still work
+		if (!this._listenersRegistered){
+			this._listenersRegistered = true;
+			this._registerCapabilityListeners();
+		}
+
+		// Init API and connect
+		await this._connectWithRetry();
+	}
+
+	_registerCapabilityListeners() {
 		this.registerCapabilityListener('clean', this.onCapabilityClean.bind(this));
 		this.registerCapabilityListener('pause', this.onCapabilityPause.bind(this));
 		this.registerCapabilityListener('stop', this.onCapabilityStop.bind(this));
@@ -36,9 +47,6 @@ class VacuumDevice extends Device {
 		this.registerCapabilityListener('work_mode', this.onCapabilityWorkMode.bind(this));
 		this.registerCapabilityListener('sweep_mode', this.onCapabilitySweepMode.bind(this));
 		this.registerCapabilityListener('clean_count_mode', this.onCapabilityCleanCountMode.bind(this));
-
-		// Init API and connect
-		await this._connectWithRetry();
 	}
 
 	// Connect, and on failure (no internet after a power cut, Ecovacs cloud down, ...) retry with backoff
@@ -215,6 +223,7 @@ class VacuumDevice extends Device {
 		if (this._reconnectTimer){
 			this.homey.clearTimeout(this._reconnectTimer);
 		}
+		this._cancelCleanWatch();
 		this._teardownApi();
 	}
 
@@ -223,6 +232,7 @@ class VacuumDevice extends Device {
 		if (this._reconnectTimer){
 			this.homey.clearTimeout(this._reconnectTimer);
 		}
+		this._cancelCleanWatch();
 		this._teardownApi();
 	}
 
@@ -517,8 +527,17 @@ class VacuumDevice extends Device {
 
 		let lastRobotState = this.getCapabilityValue('state_device');
 
+		// Always logged (only changes), so a run that stops early can be traced afterwards
+		if (workState.robot != this._robotState || workState.station != this._stationState || workState.paused != this._robotPaused){
+			this.log('Robot state: ' + this._robotState + ' => ' + workState.robot + ', station: ' + this._stationState + ' => ' + workState.station + (workState.paused ? ', paused' : ''));
+		}
+		this._robotState = workState.robot;
+		this._stationState = workState.station;
+		this._robotPaused = workState.paused;
+		this._checkStartWatch();
+
 		switch (workState.robot) {
-			case CONSTANTS.WORKMODE_ROBOT_CLEANING: 
+			case CONSTANTS.WORKMODE_ROBOT_CLEANING:
 				this.setCapabilityValue('clean', true).catch((error) => { this.log('Error: ' + error); }); 
 				break;
 			case CONSTANTS.WORKMODE_ROBOT_IDLE:
@@ -607,6 +626,11 @@ class VacuumDevice extends Device {
 		if (appdebug) { this.log('vacbot.on(ChargeState, ' + JSON.stringify(state) + ')'); }
 
 		// let lastChargeState = this.getCapabilityValue('state_charge');
+		if (state != this._chargeState){
+			this.log('Charge state: ' + this._chargeState + ' => ' + state);
+		}
+		this._chargeState = state;
+		this._checkStartWatch();
 
 		this.setCapabilityValue('state_charge', state).catch((error) => { this.log('Error: ' + error); });
 
@@ -873,6 +897,10 @@ class VacuumDevice extends Device {
 
 	_raiseError(code, message) {
 		this.log('Error ' + code + ': ' + message);
+		// Device errors (lifted, stuck, ...) start at 100, see onLastError
+		if (code > 100){
+			this._robotErrorAt = Date.now();
+		}
 		if (this.hasCapability('error_message')) {
 			this.setCapabilityValue('error_message', message).catch((error) => { this.error('Error: ' + error); });
 		}
@@ -962,7 +990,8 @@ class VacuumDevice extends Device {
 		if (value) {
 			this.setCapabilityValue('pause', false).catch((error) => { this.log('Error: ' + error); });
 			// this.setCapabilityValue('clean', true).catch((error) => { this.log('Error: ' + error); });
-			await this._runCommand('Clean');
+			// The app stops waiting after ~30s, so the start check reports in the background
+			await this._startCleaningAttempt(1, 'Clean', [], false);
 		}
 		else{
 			this.setCapabilityValue('pause', false).catch((error) => { this.log('Error: ' + error); });
@@ -1113,7 +1142,7 @@ class VacuumDevice extends Device {
 
 	async flowActionClean() {
 		if (appdebug) { this.log('flowActionClean'); }
-		await this._runCommand('Clean');
+		await this._startCleaning('Clean');
 	}
 
 	async flowActionStop() {
@@ -1227,10 +1256,10 @@ class VacuumDevice extends Device {
 		let result;
 		if (this.vacbot?.deviceClass === 'twunby'){
 			// The T90 accepts clean_V2 with type spotArea but stays idle
-			result = await this._runCommand('FreeClean', areaIds.map(id => '1,' + id).join(';'));
+			result = await this._startCleaning('FreeClean', areaIds.map(id => '1,' + id).join(';'));
 		}
 		else{
-			result = await this._runCommand('SpotArea', areaIds.join(','), 1);
+			result = await this._startCleaning('SpotArea', areaIds.join(','), 1);
 		}
 		if (appdebug) { this.log('_cleanAreas(' + areaIds + '): ' + JSON.stringify(result)); }
 	}
@@ -1389,11 +1418,193 @@ class VacuumDevice extends Device {
 	// DEEBOT API
 	// =======================================================================================================================================================================================
 
+	// Error 4200 'endpoint offline': the robot is offline, or it was set up again in the Ecovacs app and has new device
+	// data (resource) that a connection with the old data never reaches (2026-11-18..23, fixed only by a repair).
+	// Read the device list again, at most every 30min, and connect again when the data changed.
+	async _checkDeviceData() {
+		const MIN_INTERVAL = 30 * 60 * 1000;
+		if (this._deviceDataCheckedAt && Date.now() - this._deviceDataCheckedAt < MIN_INTERVAL){
+			return;
+		}
+		this._deviceDataCheckedAt = Date.now();
+		try{
+			const stored = this.getStoreValue('vacuum');
+			const vacuum = await this._getVacuum();
+			if (vacuum.resource !== stored.resource || vacuum.class !== stored.class){
+				this.log('Robot not reachable and its device data changed, connecting again');
+				this._connectWithRetry();
+			}
+			else{
+				this.log('Robot not reachable, device data unchanged' + (vacuum.status !== undefined ? ' (account status ' + vacuum.status + ')' : ''));
+			}
+		}
+		catch(error){
+			this.log('Device data check failed: ' + error.message);
+		}
+	}
+
+	// The robot can take a clean command and not clean. On 2026-12-05 and 2026-12-13 no run happened: on the 13th the state
+	// changed at 10:00:46 and the robot was charging again 20s later, so it probably started and quit (cause unknown).
+	// Check that the robot reacts and send the command once more if it doesn't. If that fails too: the flow card fails, so
+	// the flow's own error path runs. A run that quits within a minute is started once more, then a timeline message.
+	// With wait false (device tile, the app gives up waiting after ~30s) the check runs in the background and reports by timeline.
+	async _startCleaning(command, ...args) {
+		return await this._startCleaningAttempt(1, command, args, true);
+	}
+
+	async _startCleaningAttempt(attempt, command, args, wait) {
+		const START_WAIT = 60 * 1000;
+		const MAX_ATTEMPTS = 2;
+		// Already cleaning (e.g. a second card in a flow): the state won't change, nothing to check
+		if (this._isRunning(this._robotState, this._robotPaused)){
+			this._cancelCleanWatch();
+			return await this._runCommand(command, ...args);
+		}
+		this._cancelCleanWatch();
+		const watch = {
+			command, args, attempt, phase: 'starting', createdAt: Date.now(),
+			before: { robot: this._robotState, station: this._stationState, charge: this._chargeState },
+		};
+		watch.started = new Promise((resolve) => { watch.resolveStart = resolve; });
+		this._cleanWatch = watch;
+
+		let result;
+		try{
+			result = await this._runCommand(command, ...args);
+		}
+		catch(error){
+			this._cancelCleanWatch(watch);
+			throw error;
+		}
+		// The wait starts when the command is through, retries for a sleeping robot can take longer than the wait itself
+		if (watch.phase === 'starting' && this._cleanWatch === watch){
+			watch.timer = this.homey.setTimeout(() => watch.resolveStart('timeout'), START_WAIT);
+		}
+		const check = this._finishStartCheck(watch, attempt, MAX_ATTEMPTS, START_WAIT);
+		if (!wait){
+			check.catch((error) => this._notify(this.getName() + ': ' + error.message + '.'));
+			return result;
+		}
+		await check;
+		return result;
+	}
+
+	async _finishStartCheck(watch, attempt, maxAttempts, startWait) {
+		let outcome = await watch.started;
+		if (outcome === 'timeout' && this._cleanWatch === watch){
+			// A status message can get lost, ask the robot before sending the command again
+			await this._runCommand('GetWorkState').catch(() => {});
+			if (watch.phase !== 'starting'){
+				outcome = 'started';
+			}
+		}
+		if (outcome !== 'timeout'){
+			// 'started', or 'cancelled': stopped by the user or replaced by a newer start, nothing to report
+			return;
+		}
+		this._cancelCleanWatch(watch);
+		const robotError = this._robotErrorAt >= watch.createdAt;
+		if (attempt >= maxAttempts || robotError){
+			const message = 'Robot did not start cleaning (' + watch.command + ', ' + attempt + (attempt > 1 ? ' attempts' : ' attempt') + (robotError ? ', robot error' : '') + ')';
+			this.log(message);
+			if (!robotError){
+				this._raiseError(-1, message);
+			}
+			throw new Error(message);
+		}
+		this.log('Robot did not react within ' + startWait / 1000 + 's after ' + watch.command + ', sending it again');
+		await this._startCleaningAttempt(attempt + 1, watch.command, watch.args, true);
+	}
+
+	_isRunning(robot, paused) {
+		return robot != null && robot !== CONSTANTS.WORKMODE_ROBOT_IDLE && !paused;
+	}
+
+	// Only the given watch (default: any), so an older start can't end a newer one
+	_cancelCleanWatch(watch) {
+		const current = this._cleanWatch;
+		if (!current || (watch && watch !== current)){
+			return;
+		}
+		this._cleanWatch = null;
+		if (current.timer){
+			this.homey.clearTimeout(current.timer);
+		}
+		current.resolveStart('cancelled');
+	}
+
+	// Called with every WorkState and ChargeState message
+	_checkStartWatch() {
+		const watch = this._cleanWatch;
+		if (!watch){
+			return;
+		}
+		const EARLY_STOP = 60 * 1000;
+		const REACTED_MAX = 15 * 60 * 1000;
+		const running = this._isRunning(this._robotState, this._robotPaused);
+		// Any change after the command shows the robot reacted, e.g. a mopping run starts with washing the mop in the station
+		const reacted = running ||
+			(this._stationState != null && this._stationState !== watch.before.station) ||
+			(this._chargeState != null && watch.before.charge != null && this._chargeState !== watch.before.charge);
+
+		if (running && watch.phase !== 'running'){
+			if (watch.timer){
+				this.homey.clearTimeout(watch.timer);
+			}
+			watch.phase = 'running';
+			watch.startedAt = Date.now();
+			watch.resolveStart('started');
+			// Still cleaning after this time: the run started fine, stop watching
+			watch.timer = this.homey.setTimeout(() => this._cancelCleanWatch(watch), EARLY_STOP);
+		}
+		else if (reacted && watch.phase === 'starting'){
+			if (watch.timer){
+				this.homey.clearTimeout(watch.timer);
+			}
+			watch.phase = 'reacted';
+			watch.resolveStart('started');
+			// Wait for the robot to start driving, a run that quits right after that is checked then
+			watch.timer = this.homey.setTimeout(() => this._cancelCleanWatch(watch), REACTED_MAX);
+		}
+		else if (watch.phase === 'running' && this._robotState === CONSTANTS.WORKMODE_ROBOT_IDLE){
+			this._onEarlyStop(watch);
+		}
+	}
+
+	_onEarlyStop(watch) {
+		this._cancelCleanWatch(watch);
+		const seconds = Math.round((Date.now() - watch.startedAt) / 1000);
+		this.log('Cleaning stopped ' + seconds + 's after it started (' + watch.command + ')');
+		// A robot error (lifted, stuck, ...) is reported by the error itself. Don't start again, someone may be handling the robot.
+		if (this._robotErrorAt >= watch.createdAt){
+			return;
+		}
+		if (watch.attempt < 2){
+			this.log('Sending ' + watch.command + ' again');
+			this._startCleaningAttempt(watch.attempt + 1, watch.command, watch.args, true).catch((error) => {
+				this._notify(this.getName() + ': ' + error.message + '.');
+			});
+			return;
+		}
+		const message = 'Cleaning stopped ' + seconds + 's after it started, also after sending ' + watch.command + ' again';
+		this._raiseError(-1, message);
+		this._notify(this.getName() + ': ' + message + '.');
+	}
+
+	_notify(text) {
+		this.log('Timeline: ' + text);
+		this.homey.notifications.createNotification({ excerpt: text }).catch((error) => this.log('Notification failed: ' + error.message));
+	}
+
 	// Send a command and wait for the cloud response. Errors are returned to the flow card / UI instead of being
 	// lost, and transient errors are retried. Error 500 'Request Timeout' (robot didn't answer the cloud in time)
 	// happens regularly, e.g. when the robot is docked and its WiFi is sleeping.
 	async _runCommand(command, ...args) {
 		const MAX_ATTEMPTS = 3;
+		// The user stops or sends the robot home: a stop right after starting is no failed start then
+		if (/^(Stop|Pause|Charge|Park)/.test(command)){
+			this._cancelCleanWatch();
+		}
 		this._commandsRunning = (this._commandsRunning || 0) + 1;
 		try{
 			for (let attempt = 1; ; attempt++){
@@ -1402,12 +1613,20 @@ class VacuumDevice extends Device {
 				}
 				try{
 					// Wait longer than the cloud does (~20s) before it answers 500 'Request Timeout', the library default is 10s
-					return await this.vacbot.runAsync(command, ...args, { timeoutMs: 30 * 1000 });
+					const result = await this.vacbot.runAsync(command, ...args, { timeoutMs: 30 * 1000 });
+					// Commands that change something are logged, reads are too many
+					if (!/^get/i.test(command)){
+						this.log('Command ' + command + (args.length ? ' ' + JSON.stringify(args) : '') + ' ok');
+					}
+					return result;
 				}
 				catch(error){
 					const transient = this._isTransientError(error);
 					if (attempt >= MAX_ATTEMPTS || !transient){
 						this.error('Command ' + command + ' failed: ' + error.message);
+						if (/Failure code 4200\b/.test(error.message)){
+							this._checkDeviceData();
+						}
 						// Only now it's an error for the user. A status read that fails is not, see onLastError.
 						if (transient && !/^get/i.test(command)){
 							this._raiseError(Number((/Failure code (\d+)/.exec(error.message) || [])[1]) || 500, 'Command ' + command + ' failed: ' + error.message);

@@ -15,6 +15,7 @@ class FakeDevice {
 		this.available = true;
 		this.timers = [];
 		this.flowTriggers = [];
+		this.notifications = [];
 		this.homey = {
 			setTimeout: (fn, delay) => {
 				const timer = { fn, delay };
@@ -23,6 +24,11 @@ class FakeDevice {
 			},
 			clearTimeout: (timer) => {
 				this.timers = this.timers.filter((t) => t !== timer);
+			},
+			clock: { getTimezone: () => 'Europe/Stockholm' },
+			i18n: { getLanguage: () => 'en' },
+			notifications: {
+				createNotification: async ({ excerpt }) => { this.notifications.push(excerpt); },
 			},
 			flow: {
 				getDeviceTriggerCard: (id) => ({
@@ -34,6 +40,7 @@ class FakeDevice {
 	log(...args) { this.logs.push(args.join(' ')); }
 	error(...args) { this.logs.push('ERR ' + args.join(' ')); }
 	getName() { return 'Test robot'; }
+	registerCapabilityListener(id) { this.listeners = (this.listeners || []).concat(id); }
 	getStoreValue(key) { return this.store[key]; }
 	async setStoreValue(key, value) { this.store[key] = value; }
 	hasCapability() { return true; }
@@ -102,7 +109,7 @@ class FakeApi extends EventEmitter {
 		if (this.owner.devicesError) {
 			throw this.owner.devicesError;
 		}
-		return [{ did: 'did', resource: 'resource', class: 'twunby' }];
+		return [{ did: 'did', resource: this.owner.resource || 'resource', class: 'twunby' }];
 	}
 	getVacBot() {
 		const vacbot = new FakeVacbot();
